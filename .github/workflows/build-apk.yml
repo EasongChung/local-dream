@@ -203,7 +203,13 @@ jobs:
           for apk in app/build/outputs/apk/**/*.apk; do
             echo "== $apk"
             "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/certs.txt
-            digest=$(grep -m1 'Signer #1 certificate SHA-256 digest:' /tmp/certs.txt | awk '{print $NF}')
+            # apksigner changed this wording between build-tools releases
+            # ("Signer #1 ..." vs "V2 Signer: ..."), so match the suffix only.
+            digest=$(grep -m1 -i 'certificate SHA-256 digest:' /tmp/certs.txt | awk '{print $NF}' || true)
+            if [ -z "$digest" ]; then
+              echo "::error::could not parse the signer certificate digest from apksigner output"
+              exit 1
+            fi
             echo "cert sha256: $digest"
             if [ -n "$EXPECTED" ] && [ "$digest" != "$EXPECTED" ]; then
               echo "::error::$apk signed with $digest, expected $EXPECTED"
