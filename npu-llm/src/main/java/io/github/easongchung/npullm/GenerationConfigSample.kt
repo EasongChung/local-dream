@@ -25,7 +25,6 @@ data class GenerationConfigSample(
             maxTokens = this.maxTokens,
             stopWords = this.stopWords?.toTypedArray(),
             stopCount = this.stopCount,
-            nPast = this.nPast,
             imagePaths = this.imagePaths?.toTypedArray(),
             imageCount = this.imageCount,
             audioPaths = this.audioPaths?.toTypedArray(),
