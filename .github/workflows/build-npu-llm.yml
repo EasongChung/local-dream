@@ -1,0 +1,148 @@
+name: Cloud Build NPU LLM Server
+
+# Standalone build for the GenieX-based NPU LLM server (Phase 0 PoC).
+# Triggered only by pushes to the dedicated branch or manually, so the
+# image-generation APK workflow on master is never affected.
+on:
+  workflow_dispatch:
+  push:
+    branches: [npu-llm-server]
+    paths:
+      - "npu-llm/**"
+      - ".github/workflows/build-npu-llm.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ANDROID_NDK_VERSION: "27.3.13750724"
+    defaults:
+      run:
+        working-directory: npu-llm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip
+
+      - name: Install Android SDK platform, build-tools and NDK
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-36" "build-tools;35.0.0" "ndk;${ANDROID_NDK_VERSION}"
+          echo "SDK packages ready"
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > keystore.jks
+            STORE_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="$KEY_PASSWORD"
+            echo "Using repository signing key"
+          else
+            echo "::warning::No signing secrets; using throwaway key."
+            STORE_PASS="cloudbuild"
+            ALIAS="localdream"
+            KEY_PASS="cloudbuild"
+            keytool -genkeypair -v \
+              -keystore keystore.jks -storetype PKCS12 \
+              -alias localdream -keyalg RSA -keysize 4096 -validity 10000 \
+              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=NPU LLM Server,O=CloudBuild,C=US"
+          fi
+          {
+            echo "SIGNING_STORE_PASSWORD=$STORE_PASS"
+            echo "SIGNING_KEY_ALIAS=$ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+          ls -l keystore.jks
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon \
+            -PRELEASE_STORE_FILE=keystore.jks \
+            -PRELEASE_STORE_PASSWORD="$SIGNING_STORE_PASSWORD" \
+            -PRELEASE_KEY_ALIAS="$SIGNING_KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$SIGNING_KEY_PASSWORD"
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          EXPECTED="${{ vars.APK_CERT_SHA256 }}"
+          for apk in build/outputs/apk/**/*.apk; do
+            echo "== $apk"
+            "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/certs.txt
+            digest=$(grep -m1 -i 'certificate SHA-256 digest:' /tmp/certs.txt | awk '{print $NF}' || true)
+            if [ -z "$digest" ]; then
+              echo "::error::cannot parse signer digest"
+              exit 1
+            fi
+            echo "cert sha256: $digest"
+            if [ -n "$EXPECTED" ] && [ "$digest" != "$EXPECTED" ]; then
+              echo "::error::$apk signed with $digest, expected $EXPECTED"
+              exit 1
+            fi
+            sha256sum "$apk"
+          done
+
+      - name: Verify APK contains GenieX NPU runtime
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, sys, zipfile
+          required = [
+              "lib/arm64-v8a/libgeniex.so",
+              "lib/arm64-v8a/libnpu_jni.so",
+              "lib/arm64-v8a/libgeniex_plugin_qairt.so",
+              "lib/arm64-v8a/libQnnHtp.so",
+              "lib/arm64-v8a/libQnnHtpV79.so",
+              "lib/arm64-v8a/libQnnHtpV79Skel.so",
+          ]
+          apks = glob.glob("build/outputs/apk/**/*.apk", recursive=True)
+          if not apks:
+              sys.exit("no APK found")
+          for path in apks:
+              with zipfile.ZipFile(path) as z:
+                  names = set(z.namelist())
+              missing = [r for r in required if r not in names]
+              if missing:
+                  sys.exit(f"{path}: missing {missing}")
+              print(f"{path}: NPU runtime OK ({len(names)} entries)")
+          PY
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-llm-server-apk
+          path: npu-llm/build/outputs/apk/**/*.apk
+          if-no-files-found: error
