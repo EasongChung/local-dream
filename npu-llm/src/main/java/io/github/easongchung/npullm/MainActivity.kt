@@ -17,6 +17,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
@@ -38,6 +39,7 @@ import android.widget.SimpleAdapter
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -110,6 +112,15 @@ class MainActivity : FragmentActivity() {
     private lateinit var vlmWrapper: VlmWrapper
     private val modelScope = CoroutineScope(Dispatchers.IO)
 
+    /** Guards [initGenieXSdk]; the model manager cannot be re-initialised. */
+    private var sdkInitStarted = false
+
+    /** Returns from the "All files access" settings page. */
+    private val storageSettingsLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            initGenieXSdk()
+        }
+
     private val chatList = arrayListOf<ChatMessage>()
     private val vlmChatList = arrayListOf<VlmChatMessage>()
     private lateinit var modelList: List<ModelData>
@@ -141,6 +152,7 @@ class MainActivity : FragmentActivity() {
         initData()
         initView()
         setListeners()
+        requestStorageOrInit()
     }
 
     private fun resetLoadState() {
@@ -241,22 +253,97 @@ class MainActivity : FragmentActivity() {
     }
 
     /**
-     * Step 0. Parse the model list and initialise the SDK. Model presence
-     * is queried from the Rust model manager, not tracked client-side.
+     * Step 0. Parse the model list. SDK init is deferred until the storage
+     * location is known (see [requestStorageOrInit]); model presence is
+     * queried from the Rust model manager, not tracked client-side.
      */
     private fun initData() {
         parseModelList()
-        initGenieXSdk()
     }
 
     /**
-     * Step 1. initGenieXSdk environment
+     * Ask once whether models should live in Download/LocalDream/llm, then
+     * initialise the SDK against the chosen root. Keeping the store in the
+     * public Download folder means an APK reinstall does not lose the
+     * ~1.4 GB NPU package.
+     */
+    private fun requestStorageOrInit() {
+        if (sdkInitStarted) return
+        val prefs = getSharedPreferences(STORAGE_PREFS, MODE_PRIVATE)
+        val needsPrompt =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                !AppStorage.hasAllFilesAccess() &&
+                !prefs.getBoolean(KEY_STORAGE_PROMPTED, false)
+        if (!needsPrompt) {
+            initGenieXSdk()
+            return
+        }
+        AlertDialog
+            .Builder(this)
+            .setTitle("模型存储位置")
+            .setMessage(
+                "把模型保存到系统 Download/LocalDream/llm 目录后，" +
+                    "卸载重装 APK 不需要重新下载（Qwen3-1.7B 约 1.4 GB）。\n\n" +
+                    "需要授予“所有文件访问”权限；拒绝则保存到应用内部存储。",
+            )
+            .setPositiveButton("去授权") { _, _ ->
+                prefs.edit().putBoolean(KEY_STORAGE_PROMPTED, true).apply()
+                val launched =
+                    AppStorage.allFilesAccessIntents(this).any { intent ->
+                        runCatching { storageSettingsLauncher.launch(intent) }.isSuccess
+                    }
+                if (!launched) initGenieXSdk()
+            }
+            .setNegativeButton("暂用内部存储") { _, _ ->
+                prefs.edit().putBoolean(KEY_STORAGE_PROMPTED, true).apply()
+                initGenieXSdk()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    /**
+     * Step 1. Initialise the GenieX model store and plugins.
+     *
+     * [ModelManagerWrapper.init] runs before [GenieXSdk.init] so the Rust store
+     * points at [AppStorage.modelRoot]. The SDK's own init then targets
+     * filesDir/geniex and receives ALREADY_INITIALIZED, which it treats as
+     * success, leaving our root in effect.
      */
     private fun initGenieXSdk() {
-        GenieXSdk.getInstance().init(
+        if (sdkInitStarted) return
+        sdkInitStarted = true
+
+        val root = AppStorage.modelRoot(this)
+        root.mkdirs()
+        runCatching { File(root, ".nomedia").takeIf { !it.exists() }?.createNewFile() }
+        Log.i(TAG, "GenieX model root: ${root.absolutePath}")
+
+        // Touching GenieXSdk loads libnpu_jni before ModelManagerWrapper is used.
+        val sdk = GenieXSdk.getInstance()
+        modelScope.launch {
+            val outcome =
+                try {
+                    ModelManagerWrapper.init(root.absolutePath)
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+            outcome
+                .onSuccess { Log.i(TAG, "Model store ready: ${root.absolutePath}") }
+                .onFailure { Log.e(TAG, "ModelManagerWrapper.init failed", it) }
+            runOnUiThread { startSdk(sdk, root) }
+        }
+    }
+
+    private fun startSdk(
+        sdk: GenieXSdk,
+        root: File,
+    ) {
+        sdk.init(
             this,
             object : GenieXSdk.InitCallback {
                 override fun onSuccess() {
+                    Log.i(TAG, "GenieXSdk ready, models at ${root.absolutePath}")
                 }
 
                 override fun onFailure(reason: String) {
@@ -1249,6 +1336,8 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         private const val TAG = "GenieXDemo"
+        private const val STORAGE_PREFS = "npu_llm"
+        private const val KEY_STORAGE_PROMPTED = "storage_prompted"
 
         /**
          * Square edge length used for image preprocessing when the mmproj GGUF

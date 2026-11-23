@@ -4,7 +4,7 @@
     "displayName": "Qwen3-1.7B (NPU)",
     "modelName": "ai-hub-models/Qwen3-1.7B",
     "hub": "AUTO",
-    "chipset": "SM8750",
+    "chipset": "SM8750-AC",
     "type": "chat",
     "runtime": "qairt"
   },
@@ -13,7 +13,7 @@
     "displayName": "Qwen3-4B (NPU)",
     "modelName": "ai-hub-models/Qwen3-4B",
     "hub": "AUTO",
-    "chipset": "SM8750",
+    "chipset": "SM8750-AC",
     "type": "chat",
     "runtime": "qairt"
   },
@@ -22,7 +22,7 @@
     "displayName": "Qwen3-4B-Instruct-2507 (NPU)",
     "modelName": "ai-hub-models/Qwen3-4B-Instruct-2507",
     "hub": "AUTO",
-    "chipset": "SM8750",
+    "chipset": "SM8750-AC",
     "type": "chat",
     "runtime": "qairt"
   }
