@@ -129,6 +129,8 @@ jobs:
           chmod +x dit/build.sh
           bash dit/build.sh
           test -f ../jniLibs/arm64-v8a/libdit_engine.so
+          test -f ../assets/ditlibs/libggml-htp-v73.so
+          test -f ../assets/ditlibs/libggml-htp-v75.so
           test -f ../assets/ditlibs/libggml-htp-v79.so
           test -f ../assets/ditlibs/libggml-htp-v81.so
           test -f ../assets/ditlibs/libggml-htp-v85.so
@@ -143,9 +145,7 @@ jobs:
           rm -rf app/src/main/cpp/build app/src/main/cpp/dit/build
 
       # A fixed signing identity: every build must be upgrade-compatible with
-      # the previous one. The keystore lives in repository secrets; without
-      # them we fall back to a throwaway key so the workflow still runs, but
-      # such APKs cannot upgrade an installed copy.
+      # the previous one. Missing repository signing secrets must fail the build.
       - name: Prepare signing keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -154,30 +154,16 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          : "${KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 must be configured}"
+          : "${KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD must be configured}"
+          : "${KEY_ALIAS:?ANDROID_KEY_ALIAS must be configured}"
+          : "${KEY_PASSWORD:?ANDROID_KEY_PASSWORD must be configured}"
           mkdir -p app
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/keystore.jks
-            STORE_PASS="$KEYSTORE_PASSWORD"
-            ALIAS="$KEY_ALIAS"
-            KEY_PASS="$KEY_PASSWORD"
-            echo "Using repository signing key (alias: $ALIAS)"
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; using a throwaway key. These APKs cannot upgrade an installed build."
-            STORE_PASS="cloudbuild"
-            ALIAS="localdream"
-            KEY_PASS="cloudbuild"
-            keytool -genkeypair -v \
-              -keystore app/keystore.jks \
-              -storetype PKCS12 \
-              -alias localdream \
-              -keyalg RSA -keysize 4096 -validity 10000 \
-              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
-              -dname "CN=LocalDream,O=CloudBuild,C=US"
-          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > app/keystore.jks
           {
-            echo "SIGNING_STORE_PASSWORD=$STORE_PASS"
-            echo "SIGNING_KEY_ALIAS=$ALIAS"
-            echo "SIGNING_KEY_PASSWORD=$KEY_PASS"
+            echo "SIGNING_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY_ALIAS=$KEY_ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$KEY_PASSWORD"
           } >> "$GITHUB_ENV"
           ls -l app/keystore.jks
 
@@ -200,6 +186,7 @@ jobs:
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           echo "apksigner: $APKSIGNER"
           EXPECTED="${{ vars.APK_CERT_SHA256 }}"
+          : "${EXPECTED:?APK_CERT_SHA256 must be configured}"
           for apk in app/build/outputs/apk/**/*.apk; do
             echo "== $apk"
             "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/certs.txt
@@ -211,7 +198,7 @@ jobs:
               exit 1
             fi
             echo "cert sha256: $digest"
-            if [ -n "$EXPECTED" ] && [ "$digest" != "$EXPECTED" ]; then
+            if [ "$digest" != "$EXPECTED" ]; then
               echo "::error::$apk signed with $digest, expected $EXPECTED"
               exit 1
             fi
@@ -229,6 +216,8 @@ jobs:
           required = {
               "lib/arm64-v8a/libstable_diffusion_core.so",
               "lib/arm64-v8a/libdit_engine.so",
+              "assets/ditlibs/libggml-htp-v73.so",
+              "assets/ditlibs/libggml-htp-v75.so",
               "assets/ditlibs/libggml-htp-v79.so",
               "assets/ditlibs/libggml-htp-v81.so",
               "assets/ditlibs/libggml-htp-v85.so",
